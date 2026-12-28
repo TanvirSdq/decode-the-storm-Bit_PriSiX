@@ -675,6 +675,7 @@ class _WorldModel:
         prior_ticks = 220.0
         lam = (earned_val + earned_eff * 0.75 + prior_rate * prior_ticks) / (self.alive_drone_ticks + prior_ticks)
         # Keep exact online shadow price (validated via 10-policy × 16-scenario sweep)
+        lam *= 1.0
         if lam < 0.09:
             return 0.09
         if lam > 0.65:
@@ -882,11 +883,19 @@ class SkyFleetController:
     # Fast Inline Routing & Safety Margin
     # ------------------------------------------------------------------
 
-    def _safe_margin(self, start_tick: int, end_tick: int, storm_near: bool = False) -> float:
+    def _safe_margin(
+        self,
+        start_tick: int,
+        end_tick: int,
+        storm_near: bool = False,
+        drone_class: str | None = None,
+    ) -> float:
         ticks = max(1, end_tick - start_tick)
         m = 1.6 + 0.12 * ticks
         if end_tick > self.wm.wind_known_until:
-            m += 4.2
+            unk = end_tick - self.wm.wind_known_until
+            per_unk = 0.72 if drone_class == "HEAVY" else (0.52 if drone_class == "RUNNER" else 0.42)
+            m += min(16.0, 2.2 + per_unk * unk)
         if storm_near:
             m += 1.8
         return m
@@ -1284,7 +1293,7 @@ class SkyFleetController:
             pstat = wm.hub_power_at(hid, end_t)
             if require_online and pstat == "OUTAGE":
                 continue
-            margin = self._safe_margin(start_tick, end_t, storm_near=(st_t > 0))
+            margin = self._safe_margin(start_tick, end_t, storm_near=(st_t > 0), drone_class=drone_class)
             if battery < bat + margin:
                 continue
             outage_pen = 0.0
@@ -1380,6 +1389,11 @@ class SkyFleetController:
                     drone_class, cur_x, cur_y, cur_w, gx, gy, goal_r, cur_t,
                     time_value=tv, fast_detour=fast_detour, use_cache=use_cache,
                 )
+                dl_o = int(o["deadline_tick"])
+                if arrived and st_t == 0 and o["priority"] in ("CRITICAL", "URGENT") and dl_o < end_t <= dl_o + 4:
+                    dir_res = self._sim_leg(drone_class, cur_x, cur_y, cur_w, gx, gy, goal_r, cur_t)
+                    if dir_res[0] and dir_res[6] == 0 and dir_res[1] <= dl_o and (bat_used + dir_res[4] + 4.0 < battery):
+                        arrived, end_t, ex, ey, leg_bat, st_t, n_h, aim = dir_res
             else:
                 arrived, end_t, ex, ey, leg_bat, st_t, n_h = self._fast_leg_est(
                     drone_class, cur_x, cur_y, cur_w, gx, gy, goal_r, cur_t
@@ -1466,7 +1480,7 @@ class SkyFleetController:
             rec_powered = rec_pow_c
             total_bat = bat_used + rec_bat
 
-        trip_margin = 0.0 if rec_hub is None else self._safe_margin(start_tick, end_t, storm_near=(storm_ticks > 0))
+        trip_margin = 0.0 if rec_hub is None else self._safe_margin(start_tick, end_t, storm_near=(storm_ticks > 0), drone_class=drone_class)
         if rec_hub is not None and battery < total_bat + trip_margin:
             return None
 
@@ -1664,19 +1678,19 @@ class SkyFleetController:
         hub_id: str,
         pool: list[dict[str, Any]],
         drones_by_hub: dict[str, list[dict[str, Any]]],
+        avail_by_hub: dict[str, list[dict[str, Any]]] | None = None,
     ) -> list[dict[str, Any]]:
         wm = self.wm
         if len(wm.hub_ids) < 2:
             return []
         dclass = drone["drone_class"]
-        if dclass == "SCOUT":
-            return []
-        if wm.max_ticks - wm.tick < 24:
+        if wm.max_ticks - wm.tick < 20:
             return []
 
         sx, sy = float(drone["x"]), float(drone["y"])
         max_payload = float(drone["max_payload"])
         bat = float(drone["battery"])
+        is_scout = (dclass == "SCOUT")
 
         by_mid: dict[str, list[dict[str, Any]]] = {}
         for o in pool:
@@ -1685,6 +1699,14 @@ class SkyFleetController:
                 continue
             ox, oy = float(o["x"]), float(o["y"])
             d_src = _hypot(ox - sx, oy - sy)
+            dir_ok, dir_end, _, _, dir_bat, dir_st, _ = self._fast_leg_est(
+                dclass, sx, sy, wt, ox, oy, SAFE_DELIVERY_R, wm.tick + 1
+            )
+            direct_feasible = dir_ok and (bat >= dir_bat + self._safe_margin(wm.tick + 1, dir_end, storm_near=(dir_st > 0), drone_class=dclass))
+            # Check if order is actually reachable round-trip/open-jaw at full battery
+            best_rec_any = min(max(0.0, _hypot(ox - float(h["x"]), oy - float(h["y"])) - SAFE_DOCK_R) for h in wm.hubs_static.values())
+            rt_est_ok = dir_ok and (dir_bat + 0.3 + best_rec_any * 0.065 <= float(drone["max_battery"]) - 2.0)
+
             best_mid = None
             best_gain = 0.0
             for mid_id in wm.hub_ids:
@@ -1694,11 +1716,13 @@ class SkyFleetController:
                 d_mid = _hypot(ox - float(hm["x"]), oy - float(hm["y"]))
                 d_hop = wm.hub_dist[(hub_id, mid_id)]
                 gain = d_src - d_mid
-                if gain >= 75.0 and (d_hop + d_mid <= 1.32 * d_src):
-                    if o.get("perishable"):
-                        dir_ok, *_ = self._fast_leg_est(dclass, sx, sy, wt, ox, oy, SAFE_DELIVERY_R, wm.tick + 1)
-                        if dir_ok and d_src <= 560.0:
-                            continue
+                min_gain = 120.0 if is_scout else 75.0
+                if gain >= min_gain and (d_hop + d_mid <= 1.32 * d_src):
+                    # Scouts only relay unreachable orders (frees idle CRITICAL dock_full ticks on spoke maps!)
+                    if is_scout and rt_est_ok and d_src <= 600.0:
+                        continue
+                    if o.get("perishable") and rt_est_ok and d_src <= 560.0:
+                        continue
                     if gain > best_gain:
                         best_gain = gain
                         best_mid = mid_id
@@ -1711,7 +1735,7 @@ class SkyFleetController:
             mx, my = float(hm["x"]), float(hm["y"])
             local_mid_drones = drones_by_hub.get(mid_id, [])
             max_mid_cap = max((float(d["max_payload"]) for d in local_mid_drones), default=16.0)
-            if not local_mid_drones and len(items) < 2:
+            if not is_scout and not local_mid_drones and len(items) < 2:
                 continue
 
             items_sorted = sorted(
@@ -1736,7 +1760,7 @@ class SkyFleetController:
                     continue
                 batch.append(o)
                 tot_w += ow
-                if len(batch) >= 5:
+                if len(batch) >= (2 if is_scout else 5):
                     break
             if not batch:
                 continue
@@ -1746,7 +1770,7 @@ class SkyFleetController:
             )
             if not arrived or nfz_h > 0:
                 continue
-            margin = self._safe_margin(wm.tick + 1, end_t, storm_near=(st_t > 0))
+            margin = self._safe_margin(wm.tick + 1, end_t, storm_near=(st_t > 0), drone_class=dclass)
             if bat < leg_bat + margin:
                 continue
             if wm.hub_power_at(mid_id, end_t) == "OUTAGE":
@@ -1756,28 +1780,45 @@ class SkyFleetController:
                 if esc_hub is None and wm.hub_outage_remaining(mid_id, end_t) > 10:
                     continue
 
+            # Stop wasting HEAVY/RUNNER relays on single-order STANDARD/reachable trips!
             if len(batch) == 1:
                 o0 = batch[0]
                 d_src0 = _hypot(float(o0["x"]) - sx, float(o0["y"]) - sy)
-                ok_direct, *_ = self._fast_leg_est(dclass, sx, sy, tot_w, float(o0["x"]), float(o0["y"]), SAFE_DELIVERY_R, wm.tick + 1)
-                if ok_direct and d_src0 < 620.0:
-                    continue
+                ok_direct, d_end0, _, _, d_bat0, d_st0, _ = self._fast_leg_est(
+                    dclass, sx, sy, tot_w, float(o0["x"]), float(o0["y"]), SAFE_DELIVERY_R, wm.tick + 1
+                )
+                if not is_scout:
+                    if o0["priority"] == "STANDARD":
+                        continue
+                    best_rec0 = min(max(0.0, _hypot(float(o0["x"]) - float(h["x"]), float(o0["y"]) - float(h["y"])) - SAFE_DOCK_R) for h in wm.hubs_static.values())
+                    if ok_direct and (d_bat0 + 0.3 + best_rec0 * 0.065 <= float(drone["max_battery"]) - 4.0) and d_src0 < 660.0:
+                        continue
+
+            # Check backhaul synergy at target mid_id!
+            backhaul_bonus = 1.0
+            if avail_by_hub is not None:
+                mid_wait = avail_by_hub.get(mid_id, ())
+                bh_cnt = 0
+                for mo in mid_wait:
+                    if _hypot(float(mo["x"]) - sx, float(mo["y"]) - sy) + 60.0 < _hypot(float(mo["x"]) - mx, float(mo["y"]) - my):
+                        bh_cnt += 1
+                if bh_cnt >= 2:
+                    backhaul_bonus = 1.12
 
             tp = wm.est_total_possible()
             est_pts = 0.0
             for o in batch:
                 d_mid = _hypot(float(o["x"]) - mx, float(o["y"]) - my)
-                drop_est = end_t + _ceil(max(0.0, d_mid - DELIVERY_RADIUS) / 32.0) + 1
+                drop_est = end_t + _ceil(max(0.0, d_mid - DELIVERY_RADIUS) / 32.0) + (2 if is_scout else 1)
                 lt = o["first_loaded_tick"] if o.get("first_loaded_tick") is not None else wm.tick
                 est_pts += _order_score_raw(o, int(lt), drop_est) / tp
-            relay_val = 0.80 * est_pts
+            relay_val = 0.80 * est_pts * backhaul_bonus
             if local_mid_drones:
                 relay_val *= 1.15
             if dclass == "HEAVY":
                 relay_val *= 1.15
             eff_ticks = max(2.0, (end_t + 1 - wm.tick) + (leg_bat / CHARGE_RATE_PER_TICK) * 0.70)
             lam = wm.tick_shadow_price()
-            # Estimate net Lagrangian profit after subtracting amortized 2nd-leg ticks!
             second_leg_ticks = sum(max(3.0, _hypot(float(o["x"]) - mx, float(o["y"]) - my) / 32.0) for o in batch) * 0.65
             relay_score = relay_val - lam * (eff_ticks + second_leg_ticks)
             results.append({
@@ -2298,9 +2339,12 @@ class SkyFleetController:
                 and ((hid, o["id"]) not in unloaded_this_tick or unloaded_this_tick[(hid, o["id"])] < d_idx)
             ]
             batches = self._build_best_batches(d, hid, pool, max_results=6)
-            relays = self._build_relay_candidates(d, hid, pool, drones_by_hub)
+            relays = self._build_relay_candidates(d, hid, pool, drones_by_hub, avail_by_hub=avail_by_hub)
 
             pstat = wm.hub_power_at(hid, wm.tick)
+            h_obs_now = wm.hub_map.get(hid)
+            b_in_now = h_obs_now.get("blackout_in") if h_obs_now else None
+            outage_rescue = (pstat == "OUTAGE") or (pstat == "WARNING" and b_in_now is not None and b_in_now <= 4)
             can_gain_charge = (pstat != "OUTAGE") and (float(d["battery"]) < float(d["max_battery"]) - 2.0)
             best_now_profit = max([b["rate"] for b in batches] + [r["rate"] for r in relays], default=-1e9)
             drone_prefer_charge[did] = False
@@ -2334,17 +2378,24 @@ class SkyFleetController:
                 elif d["drone_class"] == "SCOUT" and b["orders"][0].get("perishable"):
                     sc += 0.7
                 # Admission control during spawn window preserves capacity/battery for CRITICAL/URGENT!
-                # Relax completely post-spawn (tick >= 195) to clear remaining positive-value orders.
+                # Relax post-spawn (tick >= 195) AND for outage-hub rescue loads (prevents wait_blk traps!).
                 if wm.tick >= 195:
                     if b["total_pts"] > 0.0:
                         all_candidates.append((sc, d, b))
+                elif outage_rescue and b["total_pts"] > 0.0 and (b["recovery_hub_id"] is None or wm.hub_power_at(b["recovery_hub_id"], b["end_tick"]) != "OUTAGE"):
+                    if sc > -1.8:
+                        all_candidates.append((sc, d, b))
                 else:
-                    floor_sc = -1.0 if float(d["battery"]) >= 0.85 * float(d["max_battery"]) else 0.0
+                    has_cu = any(o["priority"] in ("CRITICAL", "URGENT") for o in b["orders"])
+                    if float(d["battery"]) >= 0.85 * float(d["max_battery"]):
+                        floor_sc = -1.25 if has_cu else -1.0
+                    else:
+                        floor_sc = -0.25 if has_cu else 0.0
                     if sc > floor_sc:
                         all_candidates.append((sc, d, b))
 
             for r in relays:
-                if r["rate"] > -0.30 or (wm.tick >= 195 and r["total_pts"] > 0.0):
+                if r["rate"] > -0.30 or (wm.tick >= 195 and r["total_pts"] > 0.0) or (outage_rescue and r["total_pts"] > 0.0 and r["rate"] > -1.4):
                     all_candidates.append((r["rate"], d, r))
 
         all_candidates.sort(key=lambda x: (-x[0], x[1]["id"], x[2]["order_ids"]))
@@ -2418,7 +2469,7 @@ class SkyFleetController:
             if pstat == "WARNING":
                 h_obs = wm.hub_map[hid]
                 b_in = h_obs.get("blackout_in")
-                if b_in is not None and b_in <= 3 and bat < 0.72 * max_bat:
+                if b_in is not None and b_in <= 4 and bat < 0.75 * max_bat:
                     evac = self._best_powered_escape_hub(d, hid)
                     if evac is not None:
                         actions_by_id[did] = evac
