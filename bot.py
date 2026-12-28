@@ -804,6 +804,39 @@ class SkyFleetController:
             return fallback if fallback else None
 
         nh, nr, ns = best_combo
+        # Monotone dead-cash upgrade pass (ONLY when >= $30 unspent; never shrinks fleet size!).
+        # Prefers 1-tier S->R (+$30, keeps speed=32) over jumping to extra HEAVY (+$70, speed=22)
+        # once baseline HEAVY coverage is met, while preserving recon SCOUTs.
+        cur_waste = budget - (nh * c_h + nr * c_r + ns * c_s)
+        min_step = min(c_r - c_s, c_h - c_r)
+        if cur_waste >= min_step:
+            min_s_keep = max(1, min(ns, n_recon)) if n_recon > 0 else 0
+            total_n_u = nh + nr + ns
+            best_up = (nh, nr, ns)
+            best_up_sc = -1e18
+            for unh in range(nh, total_n_u + 1):
+                for unr in range(nr, total_n_u - unh + 1):
+                    uns = total_n_u - unh - unr
+                    if uns < min_s_keep:
+                        continue
+                    spent_u = unh * c_h + unr * c_r + uns * c_s
+                    if spent_u > budget:
+                        continue
+                    waste_u = budget - spent_u
+                    ps_u, pr_u, ph_u = uns / total_n_u, unr / total_n_u, unh / total_n_u
+                    r_err_u = (ps_u - t_s) ** 2 + (pr_u - t_r) ** 2 + (ph_u - t_h) ** 2
+                    sc_u = -0.65 * waste_u - 95.0 * r_err_u
+                    if unr > nr:
+                        sc_u += 18.0 * (unr - nr)
+                    if unh > nh:
+                        if nh >= 2 or (budget < 520 and nr >= 2):
+                            sc_u -= 18.0 * (unh - nh)
+                        else:
+                            sc_u += 14.0 * (unh - nh)
+                    if sc_u > best_up_sc:
+                        best_up_sc = sc_u
+                        best_up = (unh, unr, uns)
+            nh, nr, ns = best_up
         hub_weights: list[tuple[float, str]] = []
         for idx, h in enumerate(hubs):
             hid = h["id"]
@@ -2124,6 +2157,8 @@ class SkyFleetController:
             if in_range:
                 in_range.sort(key=lambda o: (
                     -PRIORITY_WEIGHTS.get(o["priority"], 1.0),
+                    0 if o.get("perishable") else 1,
+                    -float(o.get("decay_rate", 0.0)),
                     -float(o["weight"]),
                     int(o["deadline_tick"]),
                     o["id"],
@@ -2191,6 +2226,14 @@ class SkyFleetController:
                         "type": "MOVE", "drone_id": did, "x": ax, "y": ay,
                         "debug_label": f"salv->{best_sub['orders'][0]['id']}",
                     }
+                    claimed_drones.add(did)
+                    continue
+
+            # Safe endgame hover when remaining time is short (matches Phase 3 end_hov!)
+            if (wm.max_ticks - wm.tick) <= 22:
+                hov_need_c = wm.hover_drain_to_end(dx, dy, wm.tick)
+                if bat >= hov_need_c + 0.15:
+                    actions_by_id[did] = {"type": "IDLE", "drone_id": did, "debug_label": "end_hov"}
                     claimed_drones.add(did)
                     continue
 
@@ -2375,7 +2418,7 @@ class SkyFleetController:
                 elif d["drone_class"] == "RUNNER":
                     if 4.0 < max_ow <= 7.5:
                         sc += 0.5
-                elif d["drone_class"] == "SCOUT" and b["orders"][0].get("perishable"):
+                elif d["drone_class"] == "SCOUT" and any(o.get("perishable") for o in b["orders"]):
                     sc += 0.7
                 # Admission control during spawn window preserves capacity/battery for CRITICAL/URGENT!
                 # Relax post-spawn (tick >= 195) AND for outage-hub rescue loads (prevents wait_blk traps!).
